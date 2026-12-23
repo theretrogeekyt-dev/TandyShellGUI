@@ -13,6 +13,6 @@ python3 tools/icons.py $ICONS build/icons.h
 nasm -f obj -o build/video.obj src/video.asm
 # -0: 8086 instructions only, -ms: small model, -os: small code, -s: no stack checks
 wcc -q -bt=dos -0 -ms -os -s -wx -we -i=build -fo=build/desk.obj src/desk.c
-wlink option quiet,map=build/desk.map,stack=2048 system dos \
+wlink option quiet,map=build/desk.map,stack=3072 system dos \
       name build/DESK.EXE file build/desk.obj,build/video.obj
 ls -l build/DESK.EXE

@@ -10,4 +10,6 @@ if not defined DB (
     pause
     exit /b 1
 )
+rem Stop Windows from stretching the window, which blurs it on scaled screens.
+set "__COMPAT_LAYER=HIGHDPIAWARE"
 start "" "%DB%" -conf tandy.conf

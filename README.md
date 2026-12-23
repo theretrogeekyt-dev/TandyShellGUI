@@ -6,8 +6,8 @@ hard drive in place of the DOS prompt.
 ![The desktop with its top bar, dock and two windows](docs/desktop.png)
 
 This is an early prototype: a top bar with the time, Exit and Settings, a dock,
-a My Files icon, and windows that overlap. My Files can look through folders but
-cannot open or change files yet. It has only been run in DOSBox and DOSBox-X, never on a real Tandy.
+My Files, a Recycle Bin, and windows that overlap. Files deleted in My Files go
+to the bin, where they can be restored. Files cannot be opened or copied yet. It has only been run in DOSBox and DOSBox-X, never on a real Tandy.
 
 ## Try it
 
@@ -49,7 +49,8 @@ build again. Icons whose license does not allow sharing go in
 `src/icons.local.txt`, a copy of `src/icons.txt` that git ignores. Its `credit`
 lines show in the System window.
 
-Settings are saved in `C:\DESK\DESK.CFG`.
+Settings are saved in `C:\DESK\DESK.CFG`. Deleted files are kept in
+`C:\RECYCLED`.
 
 `DESK /B` times the drawing code.
 

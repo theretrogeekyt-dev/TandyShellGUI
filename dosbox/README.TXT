@@ -1,4 +1,4 @@
-TandyShellGUI 0.2.3 prototype
+TandyShellGUI 0.3 prototype
 
 TO RUN IT (Windows)
   1. Unzip this folder anywhere.
@@ -10,6 +10,8 @@ USING IT
   Dock icon              click to open; keys 1 to 5 do the same
   My Files icon          double-click to open
   Folder in My Files     double-click to open
+  Delete, in My Files    move a file to the Recycle Bin
+  Restore, Empty         put a deleted file back, or erase them all
   Drag the title bar     move a window
   x, or Esc              close the front window
   Tab                    go to the next window

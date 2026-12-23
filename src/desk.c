@@ -10,9 +10,11 @@
  * DESK /F   start even if the machine does not identify as a Tandy 1000
  */
 #include <bios.h>
+#include <direct.h>
 #include <dos.h>
 #include <fcntl.h>
 #include <i86.h>
+#include <io.h>
 #include <process.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,7 +22,7 @@
 
 #include "icons.h"
 
-#define VERSION "0.2.3"
+#define VERSION "0.3"
 
 /* ---- screen ---------------------------------------------------------- */
 
@@ -121,6 +123,38 @@ static void text(int x, int y, const char *s, int fg, int bg)
         if (x >= clip.x0 && x < clip.x1)
             v_glyph(ofs, 0xFA6E + ((*s & 0x7F) << 3) + skip, 0xF000, rows,
                     bgp, fx);
+}
+
+/* Small drawn marks, 16 x 8: the left half's rows, then the right half's. */
+static const unsigned char mark_close[16] = {
+    0x00, 0x18, 0x06, 0x01, 0x06, 0x18, 0x00, 0x00,
+    0x00, 0x18, 0x60, 0x80, 0x60, 0x18, 0x00, 0x00
+};
+static const unsigned char mark_radio[2][16] = {
+    { 0x0F, 0x30, 0x60, 0x60, 0x30, 0x0F, 0x00, 0x00,
+      0xC0, 0x30, 0x18, 0x18, 0x30, 0xC0, 0x00, 0x00 },
+    { 0x0F, 0x30, 0x67, 0x67, 0x30, 0x0F, 0x00, 0x00,
+      0xC0, 0x30, 0x98, 0x98, 0x30, 0xC0, 0x00, 0x00 }
+};
+static const unsigned char mark_check[2][16] = {
+    { 0x7F, 0x60, 0x60, 0x60, 0x60, 0x60, 0x7F, 0x00,
+      0xFE, 0x06, 0x06, 0x06, 0x06, 0x06, 0xFE, 0x00 },
+    { 0x7F, 0x60, 0x60, 0x6C, 0x63, 0x60, 0x7F, 0x00,
+      0xFE, 0x06, 0x36, 0xC6, 0x06, 0x06, 0xFE, 0x00 }
+};
+
+/* Like text, x must be a multiple of 8. */
+static void draw_mark(int x, int y, const unsigned char *mark, int fg, int bg)
+{
+    const unsigned char __far *p = mark;
+    int i, y0 = y < clip.y0 ? clip.y0 : y;
+    int rows = (clip.y1 < y + 8 ? clip.y1 : y + 8) - y0;
+
+    if (rows <= 0) return;
+    for (i = 0; i < 2; i++, x += 8, p += 8)
+        if (x >= clip.x0 && x < clip.x1)
+            v_glyph(line_ofs[y0] + ((x >> 3) << 1), FP_OFF(p) + y0 - y,
+                    FP_SEG(p), rows, pattern[bg], pattern[fg] ^ pattern[bg]);
 }
 
 static unsigned char video_mode(void)
@@ -265,10 +299,10 @@ static int read_mouse(int *x, int *y)
 
 #define BAR_H   12              /* top bar */
 #define DOCK_X  160
-#define DOCK_Y  174
+#define DOCK_Y  173
 #define DOCK_W  320
 #define TITLE_H 13
-#define TIP_Y   161             /* name shown above a dock icon */
+#define TIP_Y   160             /* name shown above a dock icon */
 
 /* A window's draw, click and key routines get positions inside the window,
  * counted from its left edge and from the bottom of its title. */
@@ -282,17 +316,20 @@ typedef struct {
 
 static void files_draw(int x, int y), files_click(int x, int y);
 static void files_key(unsigned key), files_read(void);
+static void bin_draw(int x, int y), bin_click(int x, int y);
+static void bin_key(unsigned key), bin_read(void);
 static void system_draw(int x, int y), help_draw(int x, int y);
 static void settings_draw(int x, int y), settings_click(int x, int y);
 static void settings_key(unsigned key);
 
-enum { W_FILES, W_SYSTEM, W_SETTINGS, W_HELP, NWINDOWS, W_NONE = -1 };
+enum { W_FILES, W_SYSTEM, W_SETTINGS, W_BIN, W_HELP, NWINDOWS, W_NONE = -1 };
 static Window windows[NWINDOWS] = {
     { 80, 22, 352, 131, "My Files", files_draw, files_click, files_key },
-    { 144, 40, 320, 98, "System", system_draw, NULL, NULL },
+    { 144, 40, 320, 113, "System", system_draw, NULL, NULL },
     { 208, 28, 272, 108, "Settings", settings_draw, settings_click,
       settings_key },
-    { 120, 24, 400, 124, "Help", help_draw, NULL, NULL },
+    { 200, 34, 352, 131, "Recycle Bin", bin_draw, bin_click, bin_key },
+    { 120, 24, 400, 134, "Help", help_draw, NULL, NULL },
 };
 static int order[NWINDOWS], nopen;      /* open windows, front one last */
 
@@ -304,7 +341,7 @@ dock[NDOCK] = {
     { "DOS prompt", dos_dock,      W_NONE },
     { "System",     system_dock,   W_SYSTEM },
     { "Settings",   settings_dock, W_SETTINGS },
-    { "Help",       help_dock,     W_HELP },
+    { "Recycle Bin", bin_dock,     W_BIN },
 };
 
 /* What the pointer can be on. HIT_DOCK + n is dock icon n. */
@@ -410,12 +447,13 @@ static void draw_top_bar(void)
     int down;
 
     if (clip.y0 >= BAR_H) return;
-    area(0, 0, SCR_W, BAR_H, GRAY);
+    area(0, 0, SCR_W, BAR_H - 1, GRAY);
+    area(0, BAR_H - 1, SCR_W, BAR_H, BLACK);
     down = pressed == HIT_EXIT;
-    area(exit_box.x0, 0, exit_box.x1, BAR_H, down ? WHITE : BLACK);
+    area(exit_box.x0, 0, exit_box.x1, BAR_H - 1, down ? WHITE : BLACK);
     text(16, 2, "EXIT", down ? BLACK : WHITE, down ? WHITE : BLACK);
     down = pressed == HIT_SET;
-    area(set_box.x0, 0, set_box.x1, BAR_H, down ? WHITE : BLACK);
+    area(set_box.x0, 0, set_box.x1, BAR_H - 1, down ? WHITE : BLACK);
     text(600, 2, "SET", down ? BLACK : WHITE, down ? WHITE : BLACK);
     text(clock_box.x0, 2, clock_text, BLACK, GRAY);
 }
@@ -425,17 +463,18 @@ static void draw_dock(void)
     int i, x = DOCK_X + 8;
 
     if (clip.y1 <= DOCK_Y) return;
-    area(DOCK_X, DOCK_Y, DOCK_X + DOCK_W, SCR_H, GRAY);
+    area(DOCK_X, DOCK_Y, DOCK_X + DOCK_W, SCR_H, BLACK);
+    area(DOCK_X + 2, DOCK_Y + 1, DOCK_X + DOCK_W - 2, SCR_H, GRAY);
     for (i = 0; i < NDOCK; i++, x += 64) {
-        draw_icon(x, DOCK_Y + 3, dock[i].icon, pressed == HIT_DOCK + i);
+        draw_icon(x, DOCK_Y + 4, dock[i].icon, pressed == HIT_DOCK + i);
         if (is_open(dock[i].window))
-            area(x + 20, DOCK_Y + 24, x + 28, DOCK_Y + 25, BLACK);
+            area(x + 20, DOCK_Y + 25, x + 28, DOCK_Y + 26, BLACK);
     }
 }
 
 static void tip_rect(int i, Rect *r)
 {
-    set_rect(r, DOCK_X - 16 + i * 64, TIP_Y, 96, 11);
+    set_rect(r, DOCK_X - 24 + i * 64, TIP_Y, 112, 11);
 }
 
 static void draw_tip(void)
@@ -445,7 +484,7 @@ static void draw_tip(void)
     if (tip < 0) return;
     tip_rect(tip, &r);
     area(r.x0, r.y0, r.x1, r.y1, BLACK);
-    text(r.x0 + ((12 - strlen(dock[tip].name)) / 2) * 8, r.y0 + 2,
+    text(r.x0 + ((14 - strlen(dock[tip].name)) / 2) * 8, r.y0 + 2,
          dock[tip].name, WHITE, BLACK);
 }
 
@@ -462,8 +501,9 @@ static void draw_window(int n)
     if (clip.y0 < y + TITLE_H) {
         area(x, y, x1, y + TITLE_H, bg);
         text(x + 8, y + 3, w->title, fg, bg);
-        area(x1 - 28, y + 2, x1 - 12, y + TITLE_H - 2, down ? BLACK : WHITE);
-        text(x1 - 24, y + 3, "x", down ? WHITE : BLACK, down ? BLACK : WHITE);
+        area(x1 - 24, y + 2, x1 - 8, y + TITLE_H - 2, down ? BLACK : WHITE);
+        draw_mark(x1 - 24, y + 3, mark_close, down ? WHITE : BLACK,
+                  down ? BLACK : WHITE);
     }
     if (clip.y1 > y + TITLE_H)
         area(x + 1, y + TITLE_H, x1 - 1, y1 - 1, WHITE);
@@ -533,7 +573,7 @@ static void paint_dot(int w)
 
     for (i = 0; i < NDOCK; i++)
         if (dock[i].window == w)
-            paint_area(DOCK_X + 24 + i * 64, DOCK_Y + 24, 16, 1);
+            paint_area(DOCK_X + 24 + i * 64, DOCK_Y + 25, 16, 1);
 }
 
 static void paint_hit(int hit)
@@ -586,6 +626,7 @@ static void open_window(int w)
     order[n++] = w;
     nopen = n;
     if (w == W_FILES && !was_open) files_read();
+    if (w == W_BIN && !was_open) bin_read();
     paint_title(old);
     paint_window(w);
     if (!was_open) paint_dot(w);
@@ -653,7 +694,7 @@ static int hit_test(int x, int y, int *w)
         if (!inside(&r, x, y)) continue;
         *w = order[i];
         if (y >= r.y0 + TITLE_H) return HIT_BODY;
-        return x >= r.x1 - 28 && x < r.x1 - 12 ? HIT_CLOSE : HIT_TITLE;
+        return x >= r.x1 - 24 && x < r.x1 - 8 ? HIT_CLOSE : HIT_TITLE;
     }
     if (inside(&exit_box, x, y)) return HIT_EXIT;
     if (inside(&set_box, x, y)) return HIT_SET;
@@ -677,9 +718,10 @@ static void system_draw(int x, int y)
     text(x, y + 34, buf, BLACK, WHITE);
     sprintf(buf, "Free for programs       %4u KB", mem_free);
     text(x, y + 44, buf, BLACK, WHITE);
+    text(x, y + 60, "Press F1 for a list of keys.", BLACK, WHITE);
 #ifdef ICON_CREDIT1
-    text(x, y + 60, "Icons: " ICON_CREDIT1, BLACK, WHITE);
-    text(x, y + 70, ICON_CREDIT2, BLACK, WHITE);
+    text(x, y + 76, "Icons: " ICON_CREDIT1, BLACK, WHITE);
+    text(x, y + 86, ICON_CREDIT2, BLACK, WHITE);
 #endif
 }
 
@@ -692,6 +734,8 @@ static void help_draw(int x, int y)
         "Shift+arrows   Move the front window",
         "Arrows, Enter  Choose and open in a window",
         "Backspace      Go up a folder in My Files",
+        "Delete         Move a file to the Recycle Bin",
+        "R, E           Restore or empty, in the bin",
         "F1             This help",
         "F10            Exit to DOS",
     };
@@ -700,28 +744,32 @@ static void help_draw(int x, int y)
     if (!have_mouse) text(x + 16, y + 7, "No mouse found.", BLACK, WHITE);
     else text(x + 16, y + 7, "The mouse does all of this too.", BLACK, WHITE);
     for (i = 0; i < sizeof lines / sizeof lines[0]; i++)
-        text(x + 16, y + 22 + i * 10, lines[i], BLACK, WHITE);
+        text(x + 16, y + 20 + i * 10, lines[i], BLACK, WHITE);
 }
 
-/* ---- My Files window ------------------------------------------------- */
+/* ---- lists of files, used by My Files and the Recycle Bin ------------ */
 
-#define MAX_ENTRIES 160
 #define ROWS   8
 #define LIST_Y 18
 #define ROW_H  10
 #define LIST_W 304
 #define SCROLL_X 320
+#define FOOT_Y (LIST_Y + ROWS * ROW_H + 2)      /* message and buttons */
 
 typedef struct {
     char name[13];
     char folder;
+    unsigned char slot;                 /* place in the Recycle Bin */
     unsigned long size;
     unsigned date;
 } Entry;
 
-static Entry entries[MAX_ENTRIES];
-static int nentries, files_top, files_sel, files_more;
-static char path[68] = "C:\\";
+typedef struct {
+    int window;
+    Entry *entries;
+    int max, count, top, sel, more;
+    const char *message;                /* shown instead of "1 of 5" */
+} List;
 
 static int entry_after(const Entry *a, const Entry *b)
 {
@@ -729,54 +777,51 @@ static int entry_after(const Entry *a, const Entry *b)
     return strcmp(a->name, b->name) > 0;
 }
 
-/* Read the folder in path. Folders come first, then files, both by name. */
-static void files_read(void)
+static void list_clear(List *l)
 {
-    struct find_t f;
-    char pattern[72];
-    Entry e;
-    unsigned err;
-    int i;
-
-    nentries = files_top = files_sel = files_more = 0;
-    strcpy(pattern, path);
-    strcat(pattern, "*.*");
-    for (err = _dos_findfirst(pattern, _A_SUBDIR | _A_RDONLY, &f); !err;
-         err = _dos_findnext(&f)) {
-        if (!strcmp(f.name, ".")) continue;
-        if (nentries == MAX_ENTRIES) { files_more = 1; break; }
-        strcpy(e.name, f.name);
-        e.folder = (f.attrib & _A_SUBDIR) != 0;
-        e.size = f.size;
-        e.date = f.wr_date;
-        for (i = nentries; i > 0 && entry_after(&entries[i - 1], &e); i--)
-            entries[i] = entries[i - 1];
-        entries[i] = e;
-        nentries++;
-    }
+    l->count = l->top = l->sel = l->more = 0;
+    l->message = NULL;
 }
 
-static void files_draw(int x, int y)
+/* Add an entry in order: folders first, then files, both by name. */
+static int list_add(List *l, const char *name, int slot, const struct find_t *f)
+{
+    Entry e;
+    int i;
+
+    if (l->count == l->max) { l->more = 1; return 0; }
+    strcpy(e.name, name);
+    e.folder = (f->attrib & _A_SUBDIR) != 0;
+    e.slot = slot;
+    e.size = f->size;
+    e.date = f->wr_date;
+    for (i = l->count; i > 0 && entry_after(&l->entries[i - 1], &e); i--)
+        l->entries[i] = l->entries[i - 1];
+    l->entries[i] = e;
+    l->count++;
+    return 1;
+}
+
+static void draw_button(int x, int y, int w, const char *label)
+{
+    frame(x, y, x + w, y + 12, BLACK);
+    text(x + 8, y + 2, label, BLACK, WHITE);
+}
+
+static void list_draw(const List *l, int x, int y)
 {
     char buf[44], size[12];
     const Entry *e;
     int i, row, fg, bg;
 
-    if (strlen(path) <= 40) {
-        text(x + 16, y + 5, path, BLACK, WHITE);
-    } else {
-        text(x + 16, y + 5, "...", BLACK, WHITE);
-        text(x + 40, y + 5, path + strlen(path) - 37, BLACK, WHITE);
-    }
-    area(x + 8, y + 15, x + windows[W_FILES].w - 8, y + 16, BLACK);
-
-    for (row = 0; row < ROWS && files_top + row < nentries; row++) {
+    area(x + 8, y + 15, x + windows[l->window].w - 8, y + 16, BLACK);
+    for (row = 0; row < ROWS && l->top + row < l->count; row++) {
         int ry = y + LIST_Y + row * ROW_H;
         if (ry >= clip.y1 || ry + ROW_H <= clip.y0) continue;
-        i = files_top + row;
-        e = &entries[i];
-        fg = i == files_sel ? WHITE : BLACK;
-        bg = i == files_sel ? BLACK : WHITE;
+        i = l->top + row;
+        e = &l->entries[i];
+        fg = i == l->sel ? WHITE : BLACK;
+        bg = i == l->sel ? BLACK : WHITE;
         if (e->folder) strcpy(size, "Folder");
         else sprintf(size, "%lu", e->size);
         if (!strcmp(e->name, ".."))
@@ -788,45 +833,285 @@ static void files_draw(int x, int y)
         text(x + 16, ry + 1, buf, fg, bg);
     }
 
-    if (nentries > ROWS) {              /* 1Eh and 1Fh are up and down */
-        text(x + SCROLL_X, y + LIST_Y + 2, " \x1E ", WHITE, BLACK);
-        text(x + SCROLL_X, y + LIST_Y + ROWS * ROW_H - 10, " \x1F ",
+    if (l->count > ROWS) {              /* 1Eh and 1Fh are up and down */
+        text(x + SCROLL_X, y + LIST_Y + 1, " \x1E ", WHITE, BLACK);
+        text(x + SCROLL_X, y + LIST_Y + ROWS * ROW_H - 9, " \x1F ",
              WHITE, BLACK);
     }
-    if (files_more)
-        sprintf(buf, "First %d items", nentries);
-    else if (nentries)
-        sprintf(buf, "%d of %d", files_sel + 1, nentries);
+    if (l->message)
+        strcpy(buf, l->message);
+    else if (l->more)
+        sprintf(buf, "First %d items", l->count);
+    else if (l->count)
+        sprintf(buf, "%d of %d", l->sel + 1, l->count);
     else
         strcpy(buf, "Nothing here");
-    text(x + 16, y + LIST_Y + ROWS * ROW_H + 6, buf, BLACK, WHITE);
+    text(x + 16, y + FOOT_Y + 2, buf, BLACK, WHITE);
 }
 
-static void files_paint(int from, int to)
+static void list_paint(const List *l, int from, int to)
 {
-    const Window *w = &windows[W_FILES];
+    const Window *w = &windows[l->window];
 
     paint_area(w->x, w->y + TITLE_H + LIST_Y + from * ROW_H, w->w,
                (to - from) * ROW_H);
 }
 
-static void files_select(int i)
+static void list_paint_foot(const List *l)
 {
-    int old = files_sel, top = files_top;
+    const Window *w = &windows[l->window];
 
-    if (i >= nentries) i = nentries - 1;
+    paint_area(w->x, w->y + TITLE_H + FOOT_Y, w->w, 12);
+}
+
+static void list_say(List *l, const char *message)
+{
+    l->message = message;
+    list_paint_foot(l);
+}
+
+static void list_select(List *l, int i)
+{
+    int old = l->sel, top = l->top;
+
+    if (i >= l->count) i = l->count - 1;
     if (i < 0) i = 0;
     if (i == old) return;
-    files_sel = i;
-    if (i < top) files_top = i;
-    if (i >= top + ROWS) files_top = i - ROWS + 1;
-    if (files_top != top) {
-        files_paint(0, ROWS);
+    l->sel = i;
+    if (i < top) l->top = i;
+    if (i >= top + ROWS) l->top = i - ROWS + 1;
+    if (l->top != top) {
+        list_paint(l, 0, ROWS);
     } else {
-        files_paint(old - top, old - top + 1);
-        files_paint(i - top, i - top + 1);
+        list_paint(l, old - top, old - top + 1);
+        list_paint(l, i - top, i - top + 1);
     }
-    files_paint(ROWS, ROWS + 2);        /* the "3 of 20" line */
+    list_say(l, NULL);
+}
+
+/* After entries were read again, put the choice back where it was. */
+static void list_keep(List *l, int sel, int top)
+{
+    if (sel >= l->count) sel = l->count ? l->count - 1 : 0;
+    if (top > sel) top = sel;
+    if (top > l->count - ROWS) top = l->count > ROWS ? l->count - ROWS : 0;
+    l->sel = sel;
+    l->top = top;
+}
+
+/* Returns 1 when an entry was double-clicked. */
+static int list_click(List *l, int x, int y)
+{
+    int row = y - LIST_Y;
+
+    if (row < 0) return 0;
+    row /= ROW_H;
+    if (row >= ROWS) return 0;
+    if (x >= SCROLL_X && x < SCROLL_X + 24 && l->count > ROWS) {
+        if (row <= 1) list_select(l, l->sel - ROWS);
+        else if (row >= ROWS - 2) list_select(l, l->sel + ROWS);
+    } else if (x >= 8 && x < 8 + LIST_W && l->top + row < l->count) {
+        list_select(l, l->top + row);
+        return double_click(l->window * 200 + l->sel);
+    }
+    return 0;
+}
+
+static void list_key(List *l, unsigned key)
+{
+    switch (key >> 8) {
+    case 0x48: list_select(l, l->sel - 1); break;
+    case 0x50: list_select(l, l->sel + 1); break;
+    case 0x49: list_select(l, l->sel - ROWS); break;    /* Page Up */
+    case 0x51: list_select(l, l->sel + ROWS); break;    /* Page Down */
+    case 0x47: list_select(l, 0); break;                /* Home */
+    case 0x4F: list_select(l, l->count - 1); break;     /* End */
+    }
+}
+
+/* ---- Recycle Bin ----------------------------------------------------- */
+
+/* A deleted file moves to BIN_DIR as D00, D01 and so on. BIN_INDEX holds one
+ * path of BIN_PATH bytes per number: where that file came from, or an empty
+ * path if the number is free. The path is written before the file moves, so a
+ * crash cannot leave a file in the bin with no record of where it belongs. */
+#define BIN_DIR   "C:\\RECYCLED"
+#define BIN_INDEX BIN_DIR "\\INDEX.DAT"
+#define BIN_SLOTS 64
+#define BIN_PATH  80
+
+static Entry bin_entries[BIN_SLOTS];
+static List bin = { W_BIN, bin_entries, BIN_SLOTS };
+static int bin_sure;            /* Empty was pressed once */
+
+static void bin_name(char *buf, int slot)
+{
+    sprintf(buf, BIN_DIR "\\D%02d", slot);
+}
+
+/* Opens the index. With create set, makes the folder and a blank index if
+ * they are missing. */
+static int bin_open(int *f, int create)
+{
+    static const char blank[BIN_PATH];
+    unsigned done;
+    int i;
+
+    if (!_dos_open(BIN_INDEX, O_RDWR, f)) return 1;
+    if (!create) return 0;
+    mkdir(BIN_DIR);
+    if (_dos_creat(BIN_INDEX, _A_NORMAL, f)) return 0;
+    for (i = 0; i < BIN_SLOTS; i++)
+        if (_dos_write(*f, blank, BIN_PATH, &done) || done != BIN_PATH) {
+            _dos_close(*f);
+            remove(BIN_INDEX);
+            return 0;
+        }
+    return 1;
+}
+
+static int bin_get(int f, int slot, char *from)
+{
+    unsigned done;
+
+    lseek(f, (long)slot * BIN_PATH, SEEK_SET);
+    if (_dos_read(f, from, BIN_PATH, &done) || done != BIN_PATH) return 0;
+    from[BIN_PATH - 1] = 0;
+    return 1;
+}
+
+static int bin_set(int f, int slot, const char *from)
+{
+    char rec[BIN_PATH];
+    unsigned done;
+
+    memset(rec, 0, sizeof rec);
+    strcpy(rec, from);
+    lseek(f, (long)slot * BIN_PATH, SEEK_SET);
+    return !_dos_write(f, rec, BIN_PATH, &done) && done == BIN_PATH;
+}
+
+static void bin_read(void)
+{
+    struct find_t found;
+    char from[BIN_PATH], name[20];
+    int f, i;
+
+    list_clear(&bin);
+    bin_sure = 0;
+    if (!bin_open(&f, 0)) return;
+    for (i = 0; i < BIN_SLOTS && bin_get(f, i, from); i++) {
+        if (!from[0]) continue;
+        bin_name(name, i);
+        if (_dos_findfirst(name, _A_RDONLY | _A_HIDDEN | _A_SYSTEM, &found))
+            continue;
+        list_add(&bin, strrchr(from, '\\') + 1, i, &found);
+    }
+    _dos_close(f);
+}
+
+/* Move a file to the bin. Returns NULL, or what went wrong. */
+static const char *bin_put(const char *from)
+{
+    struct find_t found;
+    char old[BIN_PATH], name[20];
+    const char *error = "The bin is full";
+    int f, i;
+
+    if (!bin_open(&f, 1)) return "Cannot use the bin";
+    for (i = 0; i < BIN_SLOTS && bin_get(f, i, old); i++) {
+        bin_name(name, i);
+        /* A number is free only if no file has it either. */
+        if (!_dos_findfirst(name, _A_RDONLY | _A_HIDDEN | _A_SYSTEM, &found))
+            continue;
+        error = "Cannot delete this file";
+        if (bin_set(f, i, from)) {
+            if (!rename(from, name)) error = NULL;
+            else bin_set(f, i, "");
+        }
+        break;
+    }
+    _dos_close(f);
+    return error;
+}
+
+/* Put a file back where it came from. Returns NULL, or what went wrong. */
+static const char *bin_restore(int slot)
+{
+    struct find_t found;
+    char from[BIN_PATH], name[20];
+    const char *error = NULL;
+    int f;
+
+    if (!bin_open(&f, 0)) return "Cannot use the bin";
+    bin_name(name, slot);
+    if (!bin_get(f, slot, from) || !from[0])
+        error = "Cannot use the bin";
+    else if (!_dos_findfirst(from, _A_SUBDIR | _A_RDONLY | _A_HIDDEN |
+                             _A_SYSTEM, &found))
+        error = "Name is in use";
+    else if (rename(name, from))
+        error = "Its folder is gone";
+    else
+        bin_set(f, slot, "");
+    _dos_close(f);
+    return error;
+}
+
+/* Erase every file in the list for good. */
+static const char *bin_empty(void)
+{
+    char name[20];
+    const char *error = NULL;
+    int f, i;
+
+    if (!bin_open(&f, 0)) return "Cannot use the bin";
+    for (i = 0; i < bin.count; i++) {
+        bin_name(name, bin.entries[i].slot);
+        _dos_setfileattr(name, _A_NORMAL);
+        if (remove(name)) error = "Some files are left";
+        else bin_set(f, bin.entries[i].slot, "");
+    }
+    _dos_close(f);
+    return error;
+}
+
+/* ---- My Files window ------------------------------------------------- */
+
+#define MAX_ENTRIES 160
+#define BUTTON_X 200                    /* the right-hand button is at +72 */
+
+static Entry file_entries[MAX_ENTRIES];
+static List files = { W_FILES, file_entries, MAX_ENTRIES };
+static char path[68] = "C:\\";
+
+static void files_read(void)
+{
+    struct find_t f;
+    char pattern[72];
+    unsigned err;
+
+    list_clear(&files);
+    strcpy(pattern, path);
+    strcat(pattern, "*.*");
+    for (err = _dos_findfirst(pattern, _A_SUBDIR | _A_RDONLY, &f); !err;
+         err = _dos_findnext(&f)) {
+        if (!strcmp(f.name, ".")) continue;
+        if (!path[3] && !strcmp(f.name, "RECYCLED")) continue;
+        if (!list_add(&files, f.name, 0, &f)) break;
+    }
+}
+
+static void files_draw(int x, int y)
+{
+    if (strlen(path) <= 40) {
+        text(x + 16, y + 5, path, BLACK, WHITE);
+    } else {
+        text(x + 16, y + 5, "...", BLACK, WHITE);
+        text(x + 40, y + 5, path + strlen(path) - 37, BLACK, WHITE);
+    }
+    list_draw(&files, x, y);
+    draw_button(x + BUTTON_X + 72, y + FOOT_Y, 64, "Delete");
 }
 
 static void files_up(void)
@@ -842,9 +1127,9 @@ static void files_up(void)
 
 static void files_open(void)
 {
-    const Entry *e = &entries[files_sel];
+    const Entry *e = &files.entries[files.sel];
 
-    if (!nentries || !e->folder) return;
+    if (!files.count || !e->folder) return;
     if (!strcmp(e->name, "..")) { files_up(); return; }
     if (strlen(path) + strlen(e->name) + 2 > sizeof path) return;
     strcat(path, e->name);
@@ -853,33 +1138,137 @@ static void files_open(void)
     paint_window(W_FILES);
 }
 
+/* The machine cannot start without these, and the bin is out of reach then. */
+static int needed_to_start(const char *name)
+{
+    if (!strcmp(path, "C:\\DESK\\") || !strcmp(path, "C:\\DOS\\")) return 1;
+    return !path[3] && (!strcmp(name, "KERNEL.SYS") ||
+                        !strcmp(name, "COMMAND.COM") ||
+                        !strcmp(name, "CONFIG.SYS"));
+}
+
+/* Read the folder and the bin again after a file moved between them. */
+static void files_moved(void)
+{
+    int sel = files.sel, top = files.top, bsel = bin.sel, btop = bin.top;
+
+    if (is_open(W_FILES)) {
+        files_read();
+        list_keep(&files, sel, top);
+        paint_window(W_FILES);
+    }
+    if (is_open(W_BIN)) {
+        bin_read();
+        list_keep(&bin, bsel, btop);
+        paint_window(W_BIN);
+    }
+}
+
+static void files_delete(void)
+{
+    const Entry *e = &files.entries[files.sel];
+    const char *error;
+    char from[BIN_PATH + 4];
+
+    if (!files.count) return;
+    if (e->folder) { list_say(&files, "Files only, for now"); return; }
+    if (needed_to_start(e->name)) {
+        list_say(&files, "Needed to start up");
+        return;
+    }
+    strcpy(from, path);
+    strcat(from, e->name);
+    error = strlen(from) < BIN_PATH ? bin_put(from) : "Cannot delete this file";
+    if (error) {
+        list_say(&files, error);
+    } else {
+        files_moved();
+        list_say(&files, "Moved to the bin");
+    }
+}
+
 static void files_click(int x, int y)
 {
-    int row = y - LIST_Y;
-
-    if (row < 0) return;
-    row /= ROW_H;
-    if (row >= ROWS) return;
-    if (x >= SCROLL_X && x < SCROLL_X + 24) {
-        if (row <= 1) files_select(files_sel - ROWS);
-        else if (row >= ROWS - 2) files_select(files_sel + ROWS);
-    } else if (x >= 8 && x < 8 + LIST_W && files_top + row < nentries) {
-        files_select(files_top + row);
-        if (double_click(files_sel)) files_open();
+    if (y >= FOOT_Y && y < FOOT_Y + 12) {
+        if (x >= BUTTON_X + 72 && x < BUTTON_X + 136) files_delete();
+    } else if (list_click(&files, x, y)) {
+        files_open();
     }
 }
 
 static void files_key(unsigned key)
 {
     switch (key >> 8) {
-    case 0x48: files_select(files_sel - 1); break;
-    case 0x50: files_select(files_sel + 1); break;
-    case 0x49: files_select(files_sel - ROWS); break;   /* Page Up */
-    case 0x51: files_select(files_sel + ROWS); break;   /* Page Down */
-    case 0x47: files_select(0); break;                  /* Home */
-    case 0x4F: files_select(nentries - 1); break;       /* End */
     case 0x1C: files_open(); break;                     /* Enter */
     case 0x0E: files_up(); break;                       /* Backspace */
+    case 0x53: files_delete(); break;                   /* Delete */
+    default:   list_key(&files, key);
+    }
+}
+
+/* ---- Recycle Bin window ---------------------------------------------- */
+
+static void bin_draw(int x, int y)
+{
+    text(x + 16, y + 5, "Deleted files", BLACK, WHITE);
+    list_draw(&bin, x, y);
+    draw_button(x + BUTTON_X - 8, y + FOOT_Y, 72, "Restore");
+    draw_button(x + BUTTON_X + 72, y + FOOT_Y, 56,
+                bin_sure ? "Sure?" : "Empty");
+}
+
+static void bin_unsure(void)
+{
+    if (!bin_sure) return;
+    bin_sure = 0;
+    list_say(&bin, NULL);
+}
+
+static void bin_do_restore(void)
+{
+    const char *error;
+
+    bin_unsure();
+    if (!bin.count) return;
+    error = bin_restore(bin.entries[bin.sel].slot);
+    if (!error) files_moved();
+    list_say(&bin, error ? error : "File restored");
+}
+
+/* Emptying cannot be undone, so it takes a second press. */
+static void bin_do_empty(void)
+{
+    const char *error;
+
+    if (!bin.count) return;
+    if (!bin_sure) {
+        bin_sure = 1;
+        list_say(&bin, "Erase all for good?");
+        return;
+    }
+    error = bin_empty();
+    bin_read();
+    paint_window(W_BIN);
+    if (error) list_say(&bin, error);
+}
+
+static void bin_click(int x, int y)
+{
+    if (y >= FOOT_Y && y < FOOT_Y + 12) {
+        if (x >= BUTTON_X + 72 && x < BUTTON_X + 128) { bin_do_empty(); return; }
+        if (x >= BUTTON_X - 8 && x < BUTTON_X + 64) bin_do_restore();
+    } else {
+        list_click(&bin, x, y);
+    }
+    bin_unsure();
+}
+
+static void bin_key(unsigned key)
+{
+    switch (key >> 8) {
+    case 0x13: bin_do_restore(); break;                 /* R */
+    case 0x12: bin_do_empty(); break;                   /* E */
+    default:   bin_unsure(); list_key(&bin, key);
     }
 }
 
@@ -915,18 +1304,15 @@ static void save_config(void)
 static void settings_draw(int x, int y)
 {
     int i, on;
-    char mark[4] = "( )";
 
     text(x + 16, y + 8, "Desktop color", BLACK, WHITE);
     for (i = 0; i < NSETTINGS; i++) {
         int ry = y + SET_Y + i * SET_H + (i == NCOLORS ? 4 : 0);
         on = i < NCOLORS ? i == config.color : config.clock24;
-        mark[0] = i < NCOLORS ? '(' : '[';
-        mark[1] = on ? (i < NCOLORS ? 7 : 'x') : ' ';   /* 7 is a dot */
-        mark[2] = i < NCOLORS ? ')' : ']';
         text(x + 16, ry, i == settings_sel ? "\x10" : " ", BLACK, WHITE);
-        text(x + 32, ry, mark, BLACK, WHITE);
-        text(x + 64, ry, i < NCOLORS ? colors[i].name : "24-hour clock",
+        draw_mark(x + 32, ry + (i < NCOLORS),
+                  i < NCOLORS ? mark_radio[on] : mark_check[on], BLACK, WHITE);
+        text(x + 56, ry, i < NCOLORS ? colors[i].name : "24-hour clock",
              BLACK, WHITE);
     }
 }
