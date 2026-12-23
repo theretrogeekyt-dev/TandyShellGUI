@@ -20,7 +20,7 @@
 
 #include "icons.h"
 
-#define VERSION "0.2"
+#define VERSION "0.2.1"
 
 /* ---- screen ---------------------------------------------------------- */
 
@@ -159,23 +159,21 @@ static void init_screen(void)
 
 /* ---- pointer --------------------------------------------------------- */
 
-#define PTR_H 14
+/* The Windows arrow, 12 x 19 there. Lines here are twice as tall as pixels
+ * are wide, so it takes half as many. */
+#define PTR_H 10
 
 static const char *const ptr_art[PTR_H] = {
-    "#",
     "##",
-    "#.#",
-    "#..#",
-    "#...#",
-    "#....#",
-    "#.....#",
-    "#......#",
-    "#.......#",
-    "#....#####",
-    "#..#..#",
-    "#.# #..#",
-    "##  #..#",
-    "     ##",
+    "#.##",
+    "#...##",
+    "#.....##",
+    "#.......##",
+    "#......#####",
+    "#..##..#",
+    "##   #..#",
+    "      #..#",
+    "       ##",
 };
 
 static unsigned char ptr_shape[8][PTR_H][6];
@@ -429,9 +427,9 @@ static void draw_dock(void)
     if (clip.y1 <= DOCK_Y) return;
     area(DOCK_X, DOCK_Y, DOCK_X + DOCK_W, SCR_H, GRAY);
     for (i = 0; i < NDOCK; i++, x += 64) {
-        draw_icon(x, DOCK_Y + 2, dock[i].icon, pressed == HIT_DOCK + i);
+        draw_icon(x, DOCK_Y + 3, dock[i].icon, pressed == HIT_DOCK + i);
         if (is_open(dock[i].window))
-            area(x + 20, DOCK_Y + 23, x + 28, DOCK_Y + 25, BLACK);
+            area(x + 20, DOCK_Y + 24, x + 28, DOCK_Y + 25, BLACK);
     }
 }
 
@@ -535,7 +533,7 @@ static void paint_dot(int w)
 
     for (i = 0; i < NDOCK; i++)
         if (dock[i].window == w)
-            paint_area(DOCK_X + 24 + i * 64, DOCK_Y + 23, 16, 2);
+            paint_area(DOCK_X + 24 + i * 64, DOCK_Y + 24, 16, 1);
 }
 
 static void paint_hit(int hit)
