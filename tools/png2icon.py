@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Put a PNG into src/icons.txt. Needs Pillow.
+"""Put a PNG into src/icons.local.txt if that exists, or else src/icons.txt.
+Needs Pillow.
 
 Usage: png2icon.py [--tile] NAME picture.png
 
-NAME is an icon in src/icons.txt, such as files. The picture is shrunk to fill
+NAME is an icon in that file, such as files. The picture is shrunk to fill
 the icon, and see-through areas stay see-through. With --tile, it is made
 smaller and centered on a white tile with rounded corners.
 """
@@ -51,10 +52,13 @@ for y in range(HEIGHT):
         row += " " if clear else nearest(color)
     rows.append(f"|{row}|\n")
 
-path = os.path.join(os.path.dirname(__file__), "..", "src", "icons.txt")
+folder = os.path.join(os.path.dirname(__file__), "..", "src")
+path = os.path.join(folder, "icons.local.txt")
+if not os.path.exists(path):
+    path = os.path.join(folder, "icons.txt")
 text = open(path).read()
 text, found = re.subn(rf"(?m)^icon {re.escape(name)}\n(\|.*\n)+",
                       lambda m: f"icon {name}\n" + "".join(rows), text)
 if not found:
-    sys.exit(f"There is no icon called {name} in src/icons.txt")
+    sys.exit(f"There is no icon called {name} in {path}")
 open(path, "w").write(text)

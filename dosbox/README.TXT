@@ -1,4 +1,4 @@
-TandyShellGUI 0.2.2 prototype
+TandyShellGUI 0.2.3 prototype
 
 TO RUN IT (Windows)
   1. Unzip this folder anywhere.

@@ -45,7 +45,9 @@ safety: this version of `COMMAND.COM` keeps data at the top of memory, where
 the Tandy screen lives. "Exit to DOS" loads `COMMAND.COM`, and `EXIT` returns.
 
 To use a PNG as an icon, run `tools/png2icon.py --tile files picture.png`, then
-build again.
+build again. Icons whose license does not allow sharing go in
+`src/icons.local.txt`, a copy of `src/icons.txt` that git ignores. Its `credit`
+lines show in the System window.
 
 Settings are saved in `C:\DESK\DESK.CFG`.
 

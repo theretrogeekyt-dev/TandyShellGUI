@@ -7,7 +7,9 @@ PATH="$WATCOM/binl64:$PATH"
 INCLUDE="$WATCOM/h"
 export WATCOM PATH INCLUDE
 mkdir -p build
-python3 tools/icons.py src/icons.txt build/icons.h
+ICONS=src/icons.txt
+[ ! -f src/icons.local.txt ] || ICONS=src/icons.local.txt
+python3 tools/icons.py $ICONS build/icons.h
 nasm -f obj -o build/video.obj src/video.asm
 # -0: 8086 instructions only, -ms: small model, -os: small code, -s: no stack checks
 wcc -q -bt=dos -0 -ms -os -s -wx -we -i=build -fo=build/desk.obj src/desk.c

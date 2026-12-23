@@ -1,1 +1,3 @@
 build/
+# Icons whose license does not allow sharing them here. Used if present.
+src/icons.local.txt

@@ -20,7 +20,7 @@
 
 #include "icons.h"
 
-#define VERSION "0.2.2"
+#define VERSION "0.2.3"
 
 /* ---- screen ---------------------------------------------------------- */
 
@@ -289,7 +289,7 @@ static void settings_key(unsigned key);
 enum { W_FILES, W_SYSTEM, W_SETTINGS, W_HELP, NWINDOWS, W_NONE = -1 };
 static Window windows[NWINDOWS] = {
     { 80, 22, 352, 131, "My Files", files_draw, files_click, files_key },
-    { 144, 40, 320, 80, "System", system_draw, NULL, NULL },
+    { 144, 40, 320, 98, "System", system_draw, NULL, NULL },
     { 208, 28, 272, 108, "Settings", settings_draw, settings_click,
       settings_key },
     { 120, 24, 400, 124, "Help", help_draw, NULL, NULL },
@@ -677,6 +677,10 @@ static void system_draw(int x, int y)
     text(x, y + 34, buf, BLACK, WHITE);
     sprintf(buf, "Free for programs       %4u KB", mem_free);
     text(x, y + 44, buf, BLACK, WHITE);
+#ifdef ICON_CREDIT1
+    text(x, y + 60, "Icons: " ICON_CREDIT1, BLACK, WHITE);
+    text(x, y + 70, ICON_CREDIT2, BLACK, WHITE);
+#endif
 }
 
 static void help_draw(int x, int y)
