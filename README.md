@@ -3,10 +3,11 @@
 A small Windows-style desktop for the Tandy 1000 series. It starts from the
 hard drive in place of the DOS prompt.
 
-![The desktop with one window](docs/desktop.png)
+![The desktop with its top bar, dock and two windows](docs/desktop.png)
 
-This is the first prototype: a pointer, one window, one icon and a way out to
-DOS. It has only been run in DOSBox and DOSBox-X, never on a real Tandy.
+This is an early prototype: a top bar with the time, Exit and Settings, a dock,
+a My Files icon, and windows that overlap. My Files can look through folders but
+cannot open or change files yet. It has only been run in DOSBox and DOSBox-X, never on a real Tandy.
 
 ## Try it
 
@@ -30,6 +31,7 @@ On Linux, with NASM, mtools, Python 3, curl, zip and
 | --- | --- |
 | `src/desk.c` | The desktop |
 | `src/video.asm` | Drawing code for the 640x200 4-color mode |
+| `src/icons.txt` | The icons, drawn in text so any editor can change them |
 | `src/mbr.asm` | Boot record for the hard drive image |
 | `image/CONFIG.SYS` | Starts the mouse driver, then the desktop |
 | `dosbox/` | DOSBox settings and the Windows start file |
@@ -41,6 +43,8 @@ On Linux, with NASM, mtools, Python 3, curl, zip and
 and not `COMMAND.COM`. That saves over 100 KB of memory. It also matters for
 safety: this version of `COMMAND.COM` keeps data at the top of memory, where
 the Tandy screen lives. "Exit to DOS" loads `COMMAND.COM`, and `EXIT` returns.
+
+Settings are saved in `C:\DESK\DESK.CFG`.
 
 `DESK /B` times the drawing code.
 

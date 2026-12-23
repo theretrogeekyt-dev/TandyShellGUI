@@ -1,4 +1,4 @@
-TandyShellGUI 0.1 prototype
+TandyShellGUI 0.2 prototype
 
 TO RUN IT (Windows)
   1. Unzip this folder anywhere.
@@ -7,11 +7,15 @@ TO RUN IT (Windows)
 
 USING IT
   Click once inside DOSBox so it takes the mouse. Ctrl+F10 gives it back.
-  Drag the title bar     move the window
-  x, or Esc              close the window
-  System icon, or Enter  open the window
-  Arrow keys             move the window
-  Exit to DOS, or F10    command prompt; type EXIT to return
+  Dock icon              click to open; keys 1 to 5 do the same
+  My Files icon          double-click to open
+  Folder in My Files     double-click to open
+  Drag the title bar     move a window
+  x, or Esc              close the front window
+  Tab                    go to the next window
+  SET                    settings: desktop color and clock
+  EXIT, or F10           command prompt; type EXIT to return
+  F1                     list of keys
   Hold Shift at startup  skip the desktop
   Ctrl+F11 / Ctrl+F12    make DOSBox slower / faster
 

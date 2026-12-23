@@ -1,4 +1,5 @@
-/* desk.c - TandyShellGUI prototype: a desktop, a pointer and one window.
+/* desk.c - TandyShellGUI prototype: a desktop with a top bar, a dock
+ * and windows.
  *
  * Runs on any Tandy 1000 with Tandy graphics, in 640x200 with 4 colors.
  * Build for the 8086 (wcc -0), small model.
@@ -10,13 +11,16 @@
  */
 #include <bios.h>
 #include <dos.h>
+#include <fcntl.h>
 #include <i86.h>
 #include <process.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define VERSION "0.1"
+#include "icons.h"
+
+#define VERSION "0.2"
 
 /* ---- screen ---------------------------------------------------------- */
 
@@ -24,8 +28,9 @@
 #define SCR_H 200
 #define MODE_TANDY4 0x0A
 
-enum { BLACK, BLUE, CYAN, WHITE };
-static const unsigned char palette[4] = { 0, 1, 3, 15 };
+/* DESK is the desktop color, which the user can change. */
+enum { BLACK, DESK, GRAY, WHITE };
+static const unsigned char palette[4] = { 0, 3, 7, 15 };
 static const unsigned pattern[4] = { 0x0000, 0x00FF, 0xFF00, 0xFFFF };
 
 extern void __cdecl v_fill(unsigned ofs, unsigned lmask, unsigned mid,
@@ -134,19 +139,22 @@ static void set_mode(unsigned char mode)
     int86(0x10, &r, &r);
 }
 
-static void init_screen(void)
+static void set_palette(int color, unsigned char value)
 {
     union REGS r;
+    r.x.ax = 0x1000;
+    r.h.bl = color;
+    r.h.bh = value;
+    int86(0x10, &r, &r);
+}
+
+static void init_screen(void)
+{
     int i;
 
     for (i = 0; i < SCR_H; i++)
         line_ofs[i] = ((i & 3) << 13) + (i >> 2) * 160;
-    for (i = 0; i < 4; i++) {
-        r.x.ax = 0x1000;
-        r.h.bl = i;
-        r.h.bh = palette[i];
-        int86(0x10, &r, &r);
-    }
+    for (i = 0; i < 4; i++) set_palette(i, palette[i]);
 }
 
 /* ---- pointer --------------------------------------------------------- */
@@ -257,221 +265,80 @@ static int read_mouse(int *x, int *y)
 
 /* ---- desktop --------------------------------------------------------- */
 
-#define BAR_Y   184
+#define BAR_H   12              /* top bar */
+#define DOCK_X  160
+#define DOCK_Y  174
+#define DOCK_W  320
 #define TITLE_H 13
-#define WIN_W   352
-#define WIN_H   112
-#define ICON_X  24
-#define ICON_Y  12
-#define ICON_W  32
-#define ICON_H  18
+#define TIP_Y   161             /* name shown above a dock icon */
 
-static const char *const icon_art[ICON_H] = {
-    "  ############################  ",
-    "  #..........................#  ",
-    "  #.########################.#  ",
-    "  #.#bbbbbbbbbbbbbbbbbbbbbb#.#  ",
-    "  #.#b....bbbbbbbbbbbbbbbbb#.#  ",
-    "  #.#bbbbbbbbbbbbbbbbbbbbbb#.#  ",
-    "  #.#b.........bbbbbbbbbbbb#.#  ",
-    "  #.#bbbbbbbbbbbbbbbbbbbbbb#.#  ",
-    "  #.#b......bbbbbbbbbbbbbbb#.#  ",
-    "  #.#bbbbbbbbbbbbbbbbbbbbbb#.#  ",
-    "  #.########################.#  ",
-    "  #..........................#  ",
-    "  ############################  ",
-    "################################",
-    "#..............................#",
-    "#.bb.............##########....#",
-    "#..............................#",
-    "################################",
+/* A window's draw, click and key routines get positions inside the window,
+ * counted from its left edge and from the bottom of its title. */
+typedef struct {
+    int x, y, w, h;
+    const char *title;
+    void (*draw)(int x, int y);
+    void (*click)(int x, int y);
+    void (*key)(unsigned key);
+} Window;
+
+static void files_draw(int x, int y), files_click(int x, int y);
+static void files_key(unsigned key), files_read(void);
+static void system_draw(int x, int y), help_draw(int x, int y);
+static void settings_draw(int x, int y), settings_click(int x, int y);
+static void settings_key(unsigned key);
+
+enum { W_FILES, W_SYSTEM, W_SETTINGS, W_HELP, NWINDOWS, W_NONE = -1 };
+static Window windows[NWINDOWS] = {
+    { 80, 22, 352, 131, "My Files", files_draw, files_click, files_key },
+    { 144, 40, 320, 80, "System", system_draw, NULL, NULL },
+    { 208, 28, 272, 108, "Settings", settings_draw, settings_click,
+      settings_key },
+    { 120, 24, 400, 124, "Help", help_draw, NULL, NULL },
 };
-static unsigned icon_bits[ICON_H][ICON_W / 8];
+static int order[NWINDOWS], nopen;      /* open windows, front one last */
 
-static const Rect icon_box  = { 16, 8, 80, 44 };
-static const Rect exit_box  = { 8, 186, 112, 199 };
-static const Rect clock_box = { 576, 188, 632, 196 };
+#define NDOCK 5
+#define DOCK_DOS 1
+static const struct { const char *name; const unsigned *icon; int window; }
+dock[NDOCK] = {
+    { "My Files",   files_dock,    W_FILES },
+    { "DOS prompt", dos_dock,      W_NONE },
+    { "System",     system_dock,   W_SYSTEM },
+    { "Settings",   settings_dock, W_SETTINGS },
+    { "Help",       help_dock,     W_HELP },
+};
 
-enum { HIT_NONE, HIT_TITLE, HIT_CLOSE, HIT_ICON, HIT_EXIT };
+/* What the pointer can be on. HIT_DOCK + n is dock icon n. */
+enum { HIT_NONE, HIT_TITLE, HIT_CLOSE, HIT_BODY, HIT_EXIT, HIT_SET, HIT_ICON,
+       HIT_DOCK };
 
-static Rect win = { 144, 32, 144 + WIN_W, 32 + WIN_H };
-static int win_open = 1;
-static int pressed = HIT_NONE;      /* button currently drawn pushed in */
+static const Rect exit_box  = { 0, 0, 64, BAR_H };
+static const Rect set_box   = { 576, 0, 640, BAR_H };
+static const Rect clock_box = { 288, 0, 352, BAR_H };
+static const Rect icon_box  = { 8, 18, 72, 50 };
+
+static int pressed = HIT_NONE;          /* button currently drawn pushed in */
+static int tip = -1;                    /* dock icon whose name is showing */
+static int icon_selected;
+#define ICON_ITEM 1000                  /* its number for double_click */
 static unsigned mem_total, mem_used, mem_free;
-static char clock_text[8];
+static char clock_text[12];
+static unsigned clock_minute = 0xFFFF;  /* minute in clock_text */
+
+/* Settings, as saved in CONFIG_FILE */
+#define CONFIG_FILE "C:\\DESK\\DESK.CFG"
+#define NCOLORS 5
+static struct { unsigned char color, clock24; } config;
+static const struct { const char *name; unsigned char color; }
+colors[NCOLORS] = {
+    { "Teal", 3 }, { "Blue", 1 }, { "Green", 2 }, { "Purple", 5 },
+    { "Dark gray", 8 }
+};
 
 static int inside(const Rect *r, int x, int y)
 {
     return x >= r->x0 && x < r->x1 && y >= r->y0 && y < r->y1;
-}
-
-static void init_icon(void)
-{
-    int x, y;
-    unsigned bit, w;
-
-    for (y = 0; y < ICON_H; y++)
-        for (x = 0; x < ICON_W; x++) {
-            bit = 0x80 >> (x & 7);
-            switch (icon_art[y][x]) {
-            case '#': w = 0; break;
-            case 'b': w = bit; break;
-            case '.': w = bit | bit << 8; break;
-            default:  w = bit << 8; break;          /* desktop color */
-            }
-            icon_bits[y][x >> 3] |= w;
-        }
-}
-
-static void draw_icon(void)
-{
-    int y0 = ICON_Y, y1 = ICON_Y + ICON_H, x0 = ICON_X, x1 = ICON_X + ICON_W;
-
-    if (y0 < clip.y0) y0 = clip.y0;
-    if (y1 > clip.y1) y1 = clip.y1;
-    if (x0 < clip.x0) x0 = clip.x0;
-    if (x1 > clip.x1) x1 = clip.x1;
-    if (x0 < x1 && y0 < y1)
-        v_blit(line_ofs[y0] + ((x0 >> 3) << 1),
-               &icon_bits[y0 - ICON_Y][(x0 - ICON_X) >> 3],
-               (x1 - x0) >> 3, y1 - y0,
-               ((ICON_W - (x1 - x0)) >> 3) << 1);
-    text(16, 34, " System ", pressed == HIT_ICON ? WHITE : BLACK,
-         pressed == HIT_ICON ? BLUE : CYAN);
-}
-
-static void draw_bar(void)
-{
-    int down = pressed == HIT_EXIT;
-
-    if (clip.y1 <= BAR_Y) return;
-    area(0, BAR_Y, SCR_W, BAR_Y + 1, BLACK);
-    area(0, BAR_Y + 1, SCR_W, SCR_H, WHITE);
-    frame(exit_box.x0, exit_box.y0, exit_box.x1, exit_box.y1, BLACK);
-    if (down)
-        area(exit_box.x0 + 1, exit_box.y0 + 1, exit_box.x1 - 1,
-             exit_box.y1 - 1, BLUE);
-    text(16, 189, "Exit to DOS", down ? WHITE : BLACK, down ? BLUE : WHITE);
-    text(clock_box.x0, clock_box.y0, clock_text, BLACK, WHITE);
-}
-
-static void draw_window(void)
-{
-    char buf[44];
-    int x = win.x0 + 16, y = win.y0 + TITLE_H + 8;
-    int cx = win.x1 - 24, down = pressed == HIT_CLOSE;
-
-    if (!win_open) return;
-    if (win.x0 >= clip.x1 || win.x1 <= clip.x0 ||
-        win.y0 >= clip.y1 || win.y1 <= clip.y0) return;
-
-    frame(win.x0, win.y0, win.x1, win.y1, BLACK);
-    area(win.x0 + 1, win.y0 + 1, win.x1 - 1, win.y0 + TITLE_H, BLUE);
-    area(win.x0 + 1, win.y0 + TITLE_H, win.x1 - 1, win.y0 + TITLE_H + 1, BLACK);
-    area(win.x0 + 1, win.y0 + TITLE_H + 1, win.x1 - 1, win.y1 - 1, WHITE);
-    text(win.x0 + 8, win.y0 + 3, "System", WHITE, BLUE);
-    area(cx - 4, win.y0 + 2, cx + 12, win.y0 + TITLE_H - 1,
-         down ? BLACK : WHITE);
-    text(cx, win.y0 + 3, "x", down ? WHITE : BLACK, down ? BLACK : WHITE);
-
-    text(x, y, "TandyShellGUI " VERSION " prototype", BLUE, WHITE);
-    sprintf(buf, "Memory in this machine  %4u KB", mem_total);
-    text(x, y += 14, buf, BLACK, WHITE);
-    sprintf(buf, "Used by the desktop     %4u KB", mem_used);
-    text(x, y += 10, buf, BLACK, WHITE);
-    sprintf(buf, "Free for programs       %4u KB", mem_free);
-    text(x, y += 10, buf, BLACK, WHITE);
-    text(x, y += 14, have_mouse ? "Drag the title bar to move the window."
-                                : "No mouse found. Use the keys below.",
-         BLACK, WHITE);
-    text(x, y += 10, "Arrows move   Esc closes   Enter opens", BLACK, WHITE);
-    text(x, y += 10, "F10 exits to DOS", BLACK, WHITE);
-}
-
-/* Repaint everything inside r, from back to front. */
-static void paint(const Rect *r)
-{
-    hide_pointer();
-    set_clip(r);
-    area(0, 0, SCR_W, BAR_Y, CYAN);
-    draw_icon();
-    draw_bar();
-    draw_window();
-    set_clip(&whole);
-}
-
-static void set_pressed(int hit)
-{
-    Rect r;
-    int old = pressed, i;
-
-    if (hit == old) return;
-    pressed = hit;
-    for (i = 0; i < 2; i++, old = hit) {
-        if (old == HIT_ICON) paint(&icon_box);
-        else if (old == HIT_EXIT) paint(&exit_box);
-        else if (old == HIT_CLOSE && win_open) {
-            r.x0 = win.x1 - 32;
-            r.x1 = win.x1;
-            r.y0 = win.y0;
-            r.y1 = win.y0 + TITLE_H;
-            paint(&r);
-        }
-    }
-}
-
-static void open_window(int open)
-{
-    if (win_open == open) return;
-    win_open = open;
-    paint(&win);
-}
-
-/* Keep the window on the desktop. x stays on a multiple of 8, so text and
- * fills never need shifting. */
-static void clamp_window(int *x, int *y)
-{
-    *x = (*x + 4) & ~7;
-    if (*x < 0) *x = 0;
-    if (*x > SCR_W - WIN_W) *x = SCR_W - WIN_W;
-    if (*y < 0) *y = 0;
-    if (*y > BAR_Y - WIN_H) *y = BAR_Y - WIN_H;
-}
-
-static void move_window(int x, int y)
-{
-    Rect old = win, r;
-
-    clamp_window(&x, &y);
-    if (!win_open || (x == win.x0 && y == win.y0)) return;
-    win.x0 = x;
-    win.y0 = y;
-    win.x1 = x + WIN_W;
-    win.y1 = y + WIN_H;
-
-    if (x >= old.x1 || win.x1 <= old.x0 || y >= old.y1 || win.y1 <= old.y0) {
-        paint(&old);
-    } else {
-        /* Only the strips that the window no longer covers. */
-        r = old;
-        if (y > old.y0) { r.y1 = y; paint(&r); }
-        else if (y < old.y0) { r.y0 = win.y1; paint(&r); }
-        r = old;
-        if (x > old.x0) { r.x1 = x; paint(&r); }
-        else if (x < old.x0) { r.x0 = win.x1; paint(&r); }
-    }
-    paint(&win);
-}
-
-static int hit_test(int x, int y)
-{
-    if (win_open && inside(&win, x, y)) {
-        if (y >= win.y0 + TITLE_H) return HIT_NONE;
-        return x >= win.x1 - 28 && x < win.x1 - 12 ? HIT_CLOSE : HIT_TITLE;
-    }
-    if (inside(&icon_box, x, y)) return HIT_ICON;
-    if (inside(&exit_box, x, y)) return HIT_EXIT;
-    return HIT_NONE;
 }
 
 /* Reads the BIOS tick count, so the main loop makes no DOS calls. */
@@ -484,24 +351,692 @@ static unsigned long ticks(void)
     return a;
 }
 
+/* Call on every click with a number for the item. Returns 1 on the second
+ * click on the same item within about half a second. */
+static int double_click(int item)
+{
+    static int last_item = -1;
+    static unsigned long last_time;
+    unsigned long now = ticks();
+    int twice = item == last_item && now - last_time <= 10;
+
+    last_item = twice ? -1 : item;
+    last_time = now;
+    return twice;
+}
+
+static void set_rect(Rect *r, int x, int y, int w, int h)
+{
+    r->x0 = x;
+    r->y0 = y;
+    r->x1 = x + w;
+    r->y1 = y + h;
+}
+
+static void window_rect(int w, Rect *r)
+{
+    set_rect(r, windows[w].x, windows[w].y, windows[w].w, windows[w].h);
+}
+
+static int front(void)
+{
+    return nopen ? order[nopen - 1] : W_NONE;
+}
+
+static int is_open(int w)
+{
+    int i;
+
+    for (i = 0; i < nopen; i++)
+        if (order[i] == w) return 1;
+    return 0;
+}
+
+static void draw_icon(int x, int y, const unsigned *bits, int down)
+{
+    int y0 = y, y1 = y + ICON_H, x0 = x, x1 = x + ICON_W;
+
+    if (y0 < clip.y0) y0 = clip.y0;
+    if (y1 > clip.y1) y1 = clip.y1;
+    if (x0 < clip.x0) x0 = clip.x0;
+    if (x1 > clip.x1) x1 = clip.x1;
+    if (x0 >= x1 || y0 >= y1) return;
+    v_blit(line_ofs[y0] + ((x0 >> 3) << 1),
+           bits + (y0 - y) * (ICON_W / 8) + ((x0 - x) >> 3),
+           (x1 - x0) >> 3, y1 - y0, ((ICON_W - (x1 - x0)) >> 3) << 1);
+    if (down) area(x + 4, y + 1, x + ICON_W - 4, y + ICON_H - 1, -1);
+}
+
+static void draw_top_bar(void)
+{
+    int down;
+
+    if (clip.y0 >= BAR_H) return;
+    area(0, 0, SCR_W, BAR_H, GRAY);
+    down = pressed == HIT_EXIT;
+    area(exit_box.x0, 0, exit_box.x1, BAR_H, down ? WHITE : BLACK);
+    text(16, 2, "EXIT", down ? BLACK : WHITE, down ? WHITE : BLACK);
+    down = pressed == HIT_SET;
+    area(set_box.x0, 0, set_box.x1, BAR_H, down ? WHITE : BLACK);
+    text(600, 2, "SET", down ? BLACK : WHITE, down ? WHITE : BLACK);
+    text(clock_box.x0, 2, clock_text, BLACK, GRAY);
+}
+
+static void draw_dock(void)
+{
+    int i, x = DOCK_X + 8;
+
+    if (clip.y1 <= DOCK_Y) return;
+    area(DOCK_X, DOCK_Y, DOCK_X + DOCK_W, SCR_H, GRAY);
+    for (i = 0; i < NDOCK; i++, x += 64) {
+        draw_icon(x, DOCK_Y + 2, dock[i].icon, pressed == HIT_DOCK + i);
+        if (is_open(dock[i].window))
+            area(x + 20, DOCK_Y + 23, x + 28, DOCK_Y + 25, BLACK);
+    }
+}
+
+static void tip_rect(int i, Rect *r)
+{
+    set_rect(r, DOCK_X - 16 + i * 64, TIP_Y, 96, 11);
+}
+
+static void draw_tip(void)
+{
+    Rect r;
+
+    if (tip < 0) return;
+    tip_rect(tip, &r);
+    area(r.x0, r.y0, r.x1, r.y1, BLACK);
+    text(r.x0 + ((12 - strlen(dock[tip].name)) / 2) * 8, r.y0 + 2,
+         dock[tip].name, WHITE, BLACK);
+}
+
+static void draw_window(int n)
+{
+    const Window *w = &windows[n];
+    int x = w->x, y = w->y, x1 = x + w->w, y1 = y + w->h;
+    int active = n == front();
+    int bg = active ? BLACK : GRAY, fg = active ? WHITE : BLACK;
+    int down = active && pressed == HIT_CLOSE;
+
+    if (x >= clip.x1 || x1 <= clip.x0 || y >= clip.y1 || y1 <= clip.y0)
+        return;
+    if (clip.y0 < y + TITLE_H) {
+        area(x, y, x1, y + TITLE_H, bg);
+        text(x + 8, y + 3, w->title, fg, bg);
+        area(x1 - 28, y + 2, x1 - 12, y + TITLE_H - 2, down ? BLACK : WHITE);
+        text(x1 - 24, y + 3, "x", down ? WHITE : BLACK, down ? BLACK : WHITE);
+    }
+    if (clip.y1 > y + TITLE_H)
+        area(x + 1, y + TITLE_H, x1 - 1, y1 - 1, WHITE);
+    frame(x, y, x1, y1, BLACK);
+    if (clip.y1 > y + TITLE_H) w->draw(x, y + TITLE_H);
+}
+
+/* Repaint everything inside r, from back to front. */
+static void paint(const Rect *r)
+{
+    Rect w;
+    int i;
+
+    hide_pointer();
+    set_clip(r);
+
+    /* Nothing behind a window that covers the whole area needs painting. */
+    for (i = nopen - 1; i >= 0; i--) {
+        window_rect(order[i], &w);
+        if (clip.x0 >= w.x0 && clip.x1 <= w.x1 &&
+            clip.y0 >= w.y0 && clip.y1 <= w.y1) break;
+    }
+    if (i < 0) {
+        area(0, BAR_H, SCR_W, SCR_H, DESK);
+        draw_icon(16, 18, files_desk, 0);
+        text(8, 41, "My Files", icon_selected ? BLACK : WHITE,
+             icon_selected ? WHITE : DESK);
+        draw_top_bar();
+        draw_dock();
+        i = 0;
+    }
+    for (; i < nopen; i++) draw_window(order[i]);
+    draw_tip();
+    set_clip(&whole);
+}
+
+static void paint_area(int x, int y, int w, int h)
+{
+    Rect r;
+
+    set_rect(&r, x, y, w, h);
+    paint(&r);
+}
+
+static void paint_window(int w)
+{
+    Rect r;
+
+    window_rect(w, &r);
+    paint(&r);
+}
+
+static void paint_title(int w)
+{
+    if (w != W_NONE)
+        paint_area(windows[w].x, windows[w].y, windows[w].w, TITLE_H);
+}
+
+static void paint_dock_icon(int i)
+{
+    paint_area(DOCK_X + 8 + i * 64, DOCK_Y, ICON_W, SCR_H - DOCK_Y);
+}
+
+static void paint_dot(int w)
+{
+    int i;
+
+    for (i = 0; i < NDOCK; i++)
+        if (dock[i].window == w)
+            paint_area(DOCK_X + 24 + i * 64, DOCK_Y + 23, 16, 2);
+}
+
+static void paint_hit(int hit)
+{
+    int w = front();
+
+    if (hit >= HIT_DOCK) paint_dock_icon(hit - HIT_DOCK);
+    else if (hit == HIT_EXIT) paint(&exit_box);
+    else if (hit == HIT_SET) paint(&set_box);
+    else if (hit == HIT_CLOSE && w != W_NONE)
+        paint_area(windows[w].x + windows[w].w - 32, windows[w].y, 32, TITLE_H);
+}
+
+static void set_pressed(int hit)
+{
+    int old = pressed;
+
+    if (hit == old) return;
+    pressed = hit;
+    paint_hit(old);
+    paint_hit(hit);
+}
+
+static void set_tip(int i)
+{
+    Rect r;
+    int old = tip;
+
+    if (i == old) return;
+    tip = i;
+    if (old >= 0) { tip_rect(old, &r); paint(&r); }
+    if (i >= 0) { tip_rect(i, &r); paint(&r); }
+}
+
+static void select_icon(int on)
+{
+    if (icon_selected == on) return;
+    icon_selected = on;
+    paint(&icon_box);
+}
+
+/* Open a window, or bring it to the front if it is open. */
+static void open_window(int w)
+{
+    int i, n, old = front(), was_open = is_open(w);
+
+    if (old == w) return;
+    for (i = n = 0; i < nopen; i++)
+        if (order[i] != w) order[n++] = order[i];
+    order[n++] = w;
+    nopen = n;
+    if (w == W_FILES && !was_open) files_read();
+    paint_title(old);
+    paint_window(w);
+    if (!was_open) paint_dot(w);
+}
+
+static void close_front(void)
+{
+    int w = front();
+
+    if (w == W_NONE) return;
+    nopen--;
+    paint_window(w);
+    paint_title(front());
+    paint_dot(w);
+}
+
+/* Keep the window between the top bar and the dock. x stays on a multiple of
+ * 8, so text and fills never need shifting. */
+static void clamp_window(int w, int *x, int *y)
+{
+    int xmax = SCR_W - windows[w].w, ymax = DOCK_Y - windows[w].h;
+
+    *x = (*x + 4) & ~7;
+    if (*x < 0) *x = 0;
+    if (*x > xmax) *x = xmax;
+    if (*y > ymax) *y = ymax;
+    if (*y < BAR_H) *y = BAR_H;
+}
+
+static void move_window(int w, int x, int y)
+{
+    Rect old, new, r;
+
+    if (w == W_NONE) return;
+    clamp_window(w, &x, &y);
+    if (x == windows[w].x && y == windows[w].y) return;
+    window_rect(w, &old);
+    windows[w].x = x;
+    windows[w].y = y;
+    window_rect(w, &new);
+
+    if (x >= old.x1 || new.x1 <= old.x0 || y >= old.y1 || new.y1 <= old.y0) {
+        paint(&old);
+    } else {
+        /* Only the strips that the window no longer covers. */
+        r = old;
+        if (y > old.y0) { r.y1 = y; paint(&r); }
+        else if (y < old.y0) { r.y0 = new.y1; paint(&r); }
+        r = old;
+        if (x > old.x0) { r.x1 = x; paint(&r); }
+        else if (x < old.x0) { r.x0 = new.x1; paint(&r); }
+    }
+    paint(&new);
+}
+
+/* Sets *w to the window under the pointer, or W_NONE. */
+static int hit_test(int x, int y, int *w)
+{
+    Rect r;
+    int i;
+
+    *w = W_NONE;
+    for (i = nopen - 1; i >= 0; i--) {
+        window_rect(order[i], &r);
+        if (!inside(&r, x, y)) continue;
+        *w = order[i];
+        if (y >= r.y0 + TITLE_H) return HIT_BODY;
+        return x >= r.x1 - 28 && x < r.x1 - 12 ? HIT_CLOSE : HIT_TITLE;
+    }
+    if (inside(&exit_box, x, y)) return HIT_EXIT;
+    if (inside(&set_box, x, y)) return HIT_SET;
+    if (inside(&icon_box, x, y)) return HIT_ICON;
+    if (y >= DOCK_Y && x >= DOCK_X && x < DOCK_X + DOCK_W)
+        return HIT_DOCK + ((x - DOCK_X) >> 6);
+    return HIT_NONE;
+}
+
+/* ---- System and Help windows ----------------------------------------- */
+
+static void system_draw(int x, int y)
+{
+    char buf[40];
+
+    x += 16;
+    text(x, y + 8, "TandyShellGUI " VERSION " prototype", BLACK, WHITE);
+    sprintf(buf, "Memory in this machine  %4u KB", mem_total);
+    text(x, y + 24, buf, BLACK, WHITE);
+    sprintf(buf, "Used by the desktop     %4u KB", mem_used);
+    text(x, y + 34, buf, BLACK, WHITE);
+    sprintf(buf, "Free for programs       %4u KB", mem_free);
+    text(x, y + 44, buf, BLACK, WHITE);
+}
+
+static void help_draw(int x, int y)
+{
+    static const char *const lines[] = {
+        "1 to 5         Open a dock icon",
+        "Tab            Go to the next window",
+        "Esc            Close the front window",
+        "Shift+arrows   Move the front window",
+        "Arrows, Enter  Choose and open in a window",
+        "Backspace      Go up a folder in My Files",
+        "F1             This help",
+        "F10            Exit to DOS",
+    };
+    int i;
+
+    if (!have_mouse) text(x + 16, y + 7, "No mouse found.", BLACK, WHITE);
+    else text(x + 16, y + 7, "The mouse does all of this too.", BLACK, WHITE);
+    for (i = 0; i < sizeof lines / sizeof lines[0]; i++)
+        text(x + 16, y + 22 + i * 10, lines[i], BLACK, WHITE);
+}
+
+/* ---- My Files window ------------------------------------------------- */
+
+#define MAX_ENTRIES 160
+#define ROWS   8
+#define LIST_Y 18
+#define ROW_H  10
+#define LIST_W 304
+#define SCROLL_X 320
+
+typedef struct {
+    char name[13];
+    char folder;
+    unsigned long size;
+    unsigned date;
+} Entry;
+
+static Entry entries[MAX_ENTRIES];
+static int nentries, files_top, files_sel, files_more;
+static char path[68] = "C:\\";
+
+static int entry_after(const Entry *a, const Entry *b)
+{
+    if (a->folder != b->folder) return b->folder;
+    return strcmp(a->name, b->name) > 0;
+}
+
+/* Read the folder in path. Folders come first, then files, both by name. */
+static void files_read(void)
+{
+    struct find_t f;
+    char pattern[72];
+    Entry e;
+    unsigned err;
+    int i;
+
+    nentries = files_top = files_sel = files_more = 0;
+    strcpy(pattern, path);
+    strcat(pattern, "*.*");
+    for (err = _dos_findfirst(pattern, _A_SUBDIR | _A_RDONLY, &f); !err;
+         err = _dos_findnext(&f)) {
+        if (!strcmp(f.name, ".")) continue;
+        if (nentries == MAX_ENTRIES) { files_more = 1; break; }
+        strcpy(e.name, f.name);
+        e.folder = (f.attrib & _A_SUBDIR) != 0;
+        e.size = f.size;
+        e.date = f.wr_date;
+        for (i = nentries; i > 0 && entry_after(&entries[i - 1], &e); i--)
+            entries[i] = entries[i - 1];
+        entries[i] = e;
+        nentries++;
+    }
+}
+
+static void files_draw(int x, int y)
+{
+    char buf[44], size[12];
+    const Entry *e;
+    int i, row, fg, bg;
+
+    if (strlen(path) <= 40) {
+        text(x + 16, y + 5, path, BLACK, WHITE);
+    } else {
+        text(x + 16, y + 5, "...", BLACK, WHITE);
+        text(x + 40, y + 5, path + strlen(path) - 37, BLACK, WHITE);
+    }
+    area(x + 8, y + 15, x + windows[W_FILES].w - 8, y + 16, BLACK);
+
+    for (row = 0; row < ROWS && files_top + row < nentries; row++) {
+        int ry = y + LIST_Y + row * ROW_H;
+        if (ry >= clip.y1 || ry + ROW_H <= clip.y0) continue;
+        i = files_top + row;
+        e = &entries[i];
+        fg = i == files_sel ? WHITE : BLACK;
+        bg = i == files_sel ? BLACK : WHITE;
+        if (e->folder) strcpy(size, "Folder");
+        else sprintf(size, "%lu", e->size);
+        if (!strcmp(e->name, ".."))
+            sprintf(buf, "%-34s", "..  Up one folder");
+        else
+            sprintf(buf, "%-12s %10s %02u/%02u/%04u", e->name, size,
+                    e->date >> 5 & 15, e->date & 31, (e->date >> 9) + 1980);
+        area(x + 8, ry, x + 8 + LIST_W, ry + ROW_H, bg);
+        text(x + 16, ry + 1, buf, fg, bg);
+    }
+
+    if (nentries > ROWS) {              /* 1Eh and 1Fh are up and down */
+        text(x + SCROLL_X, y + LIST_Y + 2, " \x1E ", WHITE, BLACK);
+        text(x + SCROLL_X, y + LIST_Y + ROWS * ROW_H - 10, " \x1F ",
+             WHITE, BLACK);
+    }
+    if (files_more)
+        sprintf(buf, "First %d items", nentries);
+    else if (nentries)
+        sprintf(buf, "%d of %d", files_sel + 1, nentries);
+    else
+        strcpy(buf, "Nothing here");
+    text(x + 16, y + LIST_Y + ROWS * ROW_H + 6, buf, BLACK, WHITE);
+}
+
+static void files_paint(int from, int to)
+{
+    const Window *w = &windows[W_FILES];
+
+    paint_area(w->x, w->y + TITLE_H + LIST_Y + from * ROW_H, w->w,
+               (to - from) * ROW_H);
+}
+
+static void files_select(int i)
+{
+    int old = files_sel, top = files_top;
+
+    if (i >= nentries) i = nentries - 1;
+    if (i < 0) i = 0;
+    if (i == old) return;
+    files_sel = i;
+    if (i < top) files_top = i;
+    if (i >= top + ROWS) files_top = i - ROWS + 1;
+    if (files_top != top) {
+        files_paint(0, ROWS);
+    } else {
+        files_paint(old - top, old - top + 1);
+        files_paint(i - top, i - top + 1);
+    }
+    files_paint(ROWS, ROWS + 2);        /* the "3 of 20" line */
+}
+
+static void files_up(void)
+{
+    char *p = path + strlen(path) - 1;  /* the closing backslash */
+
+    if (p - path <= 2) return;          /* already at C:\ */
+    while (p[-1] != '\\') p--;
+    *p = 0;
+    files_read();
+    paint_window(W_FILES);
+}
+
+static void files_open(void)
+{
+    const Entry *e = &entries[files_sel];
+
+    if (!nentries || !e->folder) return;
+    if (!strcmp(e->name, "..")) { files_up(); return; }
+    if (strlen(path) + strlen(e->name) + 2 > sizeof path) return;
+    strcat(path, e->name);
+    strcat(path, "\\");
+    files_read();
+    paint_window(W_FILES);
+}
+
+static void files_click(int x, int y)
+{
+    int row = y - LIST_Y;
+
+    if (row < 0) return;
+    row /= ROW_H;
+    if (row >= ROWS) return;
+    if (x >= SCROLL_X && x < SCROLL_X + 24) {
+        if (row <= 1) files_select(files_sel - ROWS);
+        else if (row >= ROWS - 2) files_select(files_sel + ROWS);
+    } else if (x >= 8 && x < 8 + LIST_W && files_top + row < nentries) {
+        files_select(files_top + row);
+        if (double_click(files_sel)) files_open();
+    }
+}
+
+static void files_key(unsigned key)
+{
+    switch (key >> 8) {
+    case 0x48: files_select(files_sel - 1); break;
+    case 0x50: files_select(files_sel + 1); break;
+    case 0x49: files_select(files_sel - ROWS); break;   /* Page Up */
+    case 0x51: files_select(files_sel + ROWS); break;   /* Page Down */
+    case 0x47: files_select(0); break;                  /* Home */
+    case 0x4F: files_select(nentries - 1); break;       /* End */
+    case 0x1C: files_open(); break;                     /* Enter */
+    case 0x0E: files_up(); break;                       /* Backspace */
+    }
+}
+
+/* ---- Settings window ------------------------------------------------- */
+
+#define SET_Y 22
+#define SET_H 11
+#define NSETTINGS (NCOLORS + 1)
+static int settings_sel;
+
+static void load_config(void)
+{
+    int f;
+    unsigned got = 0;
+
+    if (_dos_open(CONFIG_FILE, O_RDONLY, &f)) return;
+    _dos_read(f, &config, sizeof config, &got);
+    _dos_close(f);
+    if (got != sizeof config || config.color >= NCOLORS || config.clock24 > 1)
+        config.color = config.clock24 = 0;
+}
+
+static void save_config(void)
+{
+    int f;
+    unsigned done;
+
+    if (_dos_creat(CONFIG_FILE, _A_NORMAL, &f)) return;
+    _dos_write(f, &config, sizeof config, &done);
+    _dos_close(f);
+}
+
+static void settings_draw(int x, int y)
+{
+    int i, on;
+    char mark[4] = "( )";
+
+    text(x + 16, y + 8, "Desktop color", BLACK, WHITE);
+    for (i = 0; i < NSETTINGS; i++) {
+        int ry = y + SET_Y + i * SET_H + (i == NCOLORS ? 4 : 0);
+        on = i < NCOLORS ? i == config.color : config.clock24;
+        mark[0] = i < NCOLORS ? '(' : '[';
+        mark[1] = on ? (i < NCOLORS ? 7 : 'x') : ' ';   /* 7 is a dot */
+        mark[2] = i < NCOLORS ? ')' : ']';
+        text(x + 16, ry, i == settings_sel ? "\x10" : " ", BLACK, WHITE);
+        text(x + 32, ry, mark, BLACK, WHITE);
+        text(x + 64, ry, i < NCOLORS ? colors[i].name : "24-hour clock",
+             BLACK, WHITE);
+    }
+}
+
+static void settings_apply(int i)
+{
+    settings_sel = i;
+    if (i < NCOLORS) {
+        config.color = i;
+        set_palette(DESK, colors[i].color);
+    } else {
+        config.clock24 ^= 1;
+        clock_minute = 0xFFFF;          /* redraw it now */
+    }
+    paint_window(W_SETTINGS);
+    save_config();
+}
+
+static void settings_click(int x, int y)
+{
+    int i = y - SET_Y;
+
+    (void)x;
+    if (i >= NCOLORS * SET_H) i -= 4;
+    if (i < 0) return;
+    i /= SET_H;
+    if (i < NSETTINGS) settings_apply(i);
+}
+
+static void settings_key(unsigned key)
+{
+    int i = settings_sel;
+
+    switch (key >> 8) {
+    case 0x48: if (i > 0) i--; break;
+    case 0x50: if (i < NSETTINGS - 1) i++; break;
+    case 0x1C: case 0x39: settings_apply(i); return;    /* Enter, Space */
+    }
+    if (i == settings_sel) return;
+    settings_sel = i;
+    paint_area(windows[W_SETTINGS].x + 16,
+               windows[W_SETTINGS].y + TITLE_H + SET_Y, 8, NSETTINGS * SET_H + 4);
+}
+
+/* ---- main loop ------------------------------------------------------- */
+
 static void update_clock(void)
 {
-    static unsigned last = 0xFFFF;
     unsigned now = (unsigned)(ticks() * 5 / 5461);      /* minutes */
+    unsigned h = now / 60 % 24;
 
-    if (now == last) return;
-    last = now;
-    sprintf(clock_text, "%2u:%02u", now / 60 % 24, now % 60);
+    if (now == clock_minute) return;
+    clock_minute = now;
+    if (config.clock24)
+        sprintf(clock_text, " %2u:%02u  ", h, now % 60);
+    else
+        sprintf(clock_text, "%2u:%02u %s", h % 12 ? h % 12 : 12, now % 60,
+                h < 12 ? "AM" : "PM");
     paint(&clock_box);
 }
 
-static void run(void)
-{
-    int quit = 0, down = 0, was_down, target = HIT_NONE;
-    int nx, ny, dx = 0, dy = 0, ox = 0, oy = 0, x, y;
-    unsigned key;
+enum { RUN_ON, RUN_EXIT, RUN_DOS };
 
-    while (!quit) {
+static int open_dock(int i)
+{
+    if (i == DOCK_DOS) return RUN_DOS;
+    open_window(dock[i].window);
+    return RUN_ON;
+}
+
+static int shift_down(void)
+{
+    return *(unsigned char __far *)MK_FP(0x40, 0x17) & 3;
+}
+
+static int handle_key(unsigned key)
+{
+    int w = front(), scan = key >> 8, c = key & 0xFF;
+
+    if (c >= '1' && c < '1' + NDOCK && !shift_down())
+        return open_dock(c - '1');
+    if (w != W_NONE && shift_down()) {
+        int x = windows[w].x, y = windows[w].y;
+        switch (scan) {
+        case 0x48: move_window(w, x, y - 4); return RUN_ON;
+        case 0x50: move_window(w, x, y + 4); return RUN_ON;
+        case 0x4B: move_window(w, x - 8, y); return RUN_ON;
+        case 0x4D: move_window(w, x + 8, y); return RUN_ON;
+        }
+    }
+    switch (scan) {
+    case 0x01: close_front(); break;                    /* Esc */
+    case 0x0F: if (nopen > 1) open_window(order[0]); break;     /* Tab */
+    case 0x3B: open_window(W_HELP); break;              /* F1 */
+    case 0x44: return RUN_EXIT;                         /* F10 */
+    default:
+        if (w != W_NONE) {
+            if (windows[w].key) windows[w].key(key);
+        } else if (scan == 0x1C) {
+            open_window(W_FILES);
+        }
+    }
+    return RUN_ON;
+}
+
+/* Runs the desktop until the user leaves it. Returns RUN_EXIT or RUN_DOS. */
+static int run(void)
+{
+    int result = RUN_ON, down = 0, was_down, target = HIT_NONE;
+    int nx, ny, dx = 0, dy = 0, ox = 0, oy = 0, x, y, w, hit;
+
+    while (result == RUN_ON) {
         update_clock();
 
         if (have_mouse) {
@@ -511,66 +1046,84 @@ static void run(void)
             down = read_mouse(&nx, &ny);
 
             if (nx != ptr_x || ny != ptr_y) {
-                x = nx - dx;
-                y = ny - dy;
-                clamp_window(&x, &y);
                 v_retrace();
                 hide_pointer();
-                if (target == HIT_TITLE && (x != ox || y != oy)) {
-                    frame(ox, oy, ox + WIN_W, oy + WIN_H, -1);
-                    frame(x, y, x + WIN_W, y + WIN_H, -1);
-                    ox = x;
-                    oy = y;
-                }
                 ptr_x = nx;
                 ptr_y = ny;
-                if (target > HIT_TITLE)
-                    set_pressed(hit_test(nx, ny) == target ? target : HIT_NONE);
+                if (target == HIT_TITLE) {
+                    w = front();
+                    x = nx - dx;
+                    y = ny - dy;
+                    clamp_window(w, &x, &y);
+                    if (x != ox || y != oy) {
+                        frame(ox, oy, ox + windows[w].w, oy + windows[w].h, -1);
+                        frame(x, y, x + windows[w].w, y + windows[w].h, -1);
+                        ox = x;
+                        oy = y;
+                    }
+                } else {
+                    show_pointer();
+                    hit = hit_test(nx, ny, &w);
+                    if (target != HIT_NONE)
+                        set_pressed(hit == target ? target : HIT_NONE);
+                    else
+                        set_tip(hit >= HIT_DOCK ? hit - HIT_DOCK : -1);
+                }
             }
 
             if (down && !was_down) {
-                target = hit_test(ptr_x, ptr_y);
+                target = hit_test(ptr_x, ptr_y, &w);
+                if (target != HIT_ICON) select_icon(0);
+                if (w != W_NONE) open_window(w);        /* to the front */
                 if (target == HIT_TITLE) {
-                    dx = ptr_x - win.x0;
-                    dy = ptr_y - win.y0;
-                    ox = win.x0;
-                    oy = win.y0;
+                    dx = ptr_x - windows[w].x;
+                    dy = ptr_y - windows[w].y;
+                    ox = windows[w].x;
+                    oy = windows[w].y;
                     hide_pointer();
-                    frame(ox, oy, ox + WIN_W, oy + WIN_H, -1);
+                    frame(ox, oy, ox + windows[w].w, oy + windows[w].h, -1);
+                } else if (target == HIT_BODY) {
+                    if (windows[w].click)
+                        windows[w].click(ptr_x - windows[w].x,
+                                         ptr_y - windows[w].y - TITLE_H);
+                    target = HIT_NONE;
+                } else if (target == HIT_ICON) {
+                    select_icon(1);
+                    if (double_click(ICON_ITEM)) {
+                        select_icon(0);
+                        open_window(W_FILES);
+                    }
+                    target = HIT_NONE;
                 } else {
                     set_pressed(target);
                 }
             } else if (!down && was_down) {
-                int hit = target;
+                hit = target;
                 target = HIT_NONE;
                 if (hit == HIT_TITLE) {
+                    w = front();
                     hide_pointer();
-                    frame(ox, oy, ox + WIN_W, oy + WIN_H, -1);
-                    move_window(ox, oy);
+                    frame(ox, oy, ox + windows[w].w, oy + windows[w].h, -1);
+                    move_window(w, ox, oy);
                 } else if (hit != HIT_NONE && pressed == hit) {
                     set_pressed(HIT_NONE);
-                    if (hit == HIT_CLOSE) open_window(0);
-                    else if (hit == HIT_ICON) open_window(1);
-                    else quit = 1;
+                    if (hit == HIT_CLOSE) close_front();
+                    else if (hit == HIT_SET) open_window(W_SETTINGS);
+                    else if (hit == HIT_EXIT) result = RUN_EXIT;
+                    else result = open_dock(hit - HIT_DOCK);
                 }
             }
             show_pointer();
         }
 
         if (!_bios_keybrd(_KEYBRD_READY)) continue;
-        key = _bios_keybrd(_KEYBRD_READ);
-        if (target != HIT_NONE) continue;       /* a button is held down */
-        switch (key >> 8) {
-        case 0x48: move_window(win.x0, win.y0 - 4); break;
-        case 0x50: move_window(win.x0, win.y0 + 4); break;
-        case 0x4B: move_window(win.x0 - 8, win.y0); break;
-        case 0x4D: move_window(win.x0 + 8, win.y0); break;
-        case 0x01: open_window(0); break;               /* Esc */
-        case 0x1C: open_window(1); break;               /* Enter */
-        case 0x44: quit = 1; break;                     /* F10 */
-        }
+        w = _bios_keybrd(_KEYBRD_READ);
+        if (target == HIT_NONE)                 /* no button is held down */
+            result = handle_key(w);
     }
     hide_pointer();
+    tip = -1;
+    return result;
 }
 
 /* ---- startup --------------------------------------------------------- */
@@ -632,8 +1185,10 @@ static unsigned long bench_time(int what, int count)
     for (i = 0; i < count; i++)
         switch (what) {
         case 0: paint(&whole); break;
-        case 1: paint(&win); break;
-        case 2: move_window(win.x0 + (i & 1 ? -8 : 8), win.y0); break;
+        case 1: paint_window(W_FILES); break;
+        case 2: move_window(W_FILES, windows[W_FILES].x + (i & 1 ? -8 : 8),
+                            windows[W_FILES].y);
+                break;
         case 3: hide_pointer();
                 ptr_x = 100 + i % 300;
                 show_pointer();
@@ -649,7 +1204,7 @@ static int start_desktop(int force)
 {
     unsigned char old_mode;
 
-    if (*(unsigned char __far *)MK_FP(0x40, 0x17) & 3) {
+    if (shift_down()) {
         puts("Shift is held down, so the desktop was skipped.");
         return START_SKIPPED;
     }
@@ -675,7 +1230,8 @@ static int start_desktop(int force)
     }
     init_screen();
     init_pointer();
-    init_icon();
+    load_config();
+    set_palette(DESK, colors[config.color].color);
     paint(&whole);
     return START_OK;
 }
@@ -688,6 +1244,7 @@ static void bench(void)
     unsigned long t[4];
     int i;
 
+    open_window(W_FILES);
     for (i = 0; i < 4; i++) t[i] = bench_time(i, i == 3 ? 500 : 20);
     set_mode(3);
     for (i = 0; i < 4; i++)
@@ -695,23 +1252,16 @@ static void bench(void)
     printf("%-22s %5u KB\n", "Memory used", mem_used);
 }
 
-/* DOS started the desktop in place of COMMAND.COM, so there is nothing to
- * return to. "Exit to DOS" runs COMMAND.COM, and EXIT comes back here. */
-static void shell_loop(int force)
+/* Run a command prompt. EXIT comes back here. */
+static void dos_prompt(void)
 {
-    putenv("COMSPEC=C:\\COMMAND.COM");
-    putenv("PATH=C:\\;C:\\DOS;C:\\DESK");
-    putenv("PROMPT=$P$G");
-    for (;;) {
-        if (start_desktop(force) == START_OK) {
-            run();
-            set_mode(3);
-        }
-        puts("Type EXIT to go to the desktop.");
-        if (spawnl(P_WAIT, "C:\\COMMAND.COM", "C:\\COMMAND.COM", NULL) == -1) {
-            puts("Cannot start C:\\COMMAND.COM. Press a key to try again.");
-            _bios_keybrd(_KEYBRD_READ);
-        }
+    const char *com = getenv("COMSPEC");
+
+    if (!com) com = "C:\\COMMAND.COM";
+    puts("Type EXIT to go to the desktop.");
+    if (spawnl(P_WAIT, com, com, NULL) == -1) {
+        printf("Cannot start %s. Press a key to try again.\n", com);
+        _bios_keybrd(_KEYBRD_READ);
     }
 }
 
@@ -724,15 +1274,27 @@ int main(int argc, char **argv)
         else if (!stricmp(argv[i], "/F")) force = 1;
         else if (!stricmp(argv[i], "/S")) shell = 1;
     }
-    if (shell) shell_loop(force);
-
-    i = start_desktop(force);
-    if (i != START_OK) return i == START_FAILED;
-    if (timing) {
-        bench();
-    } else {
-        run();
-        set_mode(3);
+    if (shell) {
+        /* DOS started the desktop in place of COMMAND.COM, so there is no
+         * environment, and nothing to return to. */
+        putenv("COMSPEC=C:\\COMMAND.COM");
+        putenv("PATH=C:\\;C:\\DOS;C:\\DESK");
+        putenv("PROMPT=$P$G");
     }
-    return 0;
+
+    for (;;) {
+        i = start_desktop(force);
+        if (i == START_OK) {
+            if (timing) {
+                bench();
+                return 0;
+            }
+            i = run();
+            set_mode(3);
+            if (i == RUN_EXIT && !shell) return 0;
+        } else if (!shell) {
+            return i == START_FAILED;
+        }
+        dos_prompt();
+    }
 }
