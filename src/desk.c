@@ -20,7 +20,7 @@
 
 #include "icons.h"
 
-#define VERSION "0.2.1"
+#define VERSION "0.2.2"
 
 /* ---- screen ---------------------------------------------------------- */
 
@@ -1064,8 +1064,7 @@ static int run(void)
                     hit = hit_test(nx, ny, &w);
                     if (target != HIT_NONE)
                         set_pressed(hit == target ? target : HIT_NONE);
-                    else
-                        set_tip(hit >= HIT_DOCK ? hit - HIT_DOCK : -1);
+                    set_tip(hit >= HIT_DOCK ? hit - HIT_DOCK : -1);
                 }
             }
 

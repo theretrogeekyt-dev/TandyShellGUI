@@ -44,6 +44,9 @@ and not `COMMAND.COM`. That saves over 100 KB of memory. It also matters for
 safety: this version of `COMMAND.COM` keeps data at the top of memory, where
 the Tandy screen lives. "Exit to DOS" loads `COMMAND.COM`, and `EXIT` returns.
 
+To use a PNG as an icon, run `tools/png2icon.py --tile files picture.png`, then
+build again.
+
 Settings are saved in `C:\DESK\DESK.CFG`.
 
 `DESK /B` times the drawing code.
